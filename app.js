@@ -1,7 +1,7 @@
 const $=s=>document.querySelector(s),cats=['全部','生活','心情','地方大小事','求助','其他'];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const date=t=>new Date(t).toLocaleDateString('zh-TW',{year:'numeric',month:'long',day:'numeric'});
-const API_BASE='https://andyaonyborf.duckdns.org';
+const API_BASE='';
 const api=async(path,data)=>{const r=await fetch(API_BASE+path,data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),j=await r.json();if(!r.ok)throw Error(j.error||'操作失敗');return j;};
 function toast(s){const t=$('#toast');t.textContent=s;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),3200);}
 function cover(post,index=0){return post.hasImage?`<img src="/api/posts/${post.id}/image" alt="投稿圖片">`:`<div class="story-art art-${index%4}" aria-hidden="true"><span>${['午後拾光','附近日常','街角來信','生活採集'][index%4]}</span><i></i><b></b></div>`;}

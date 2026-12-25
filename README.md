@@ -1,5 +1,13 @@
 # 匿名郵件
 
-Only the anonymous submission form is published here. The submission API remains on the existing server at `https://andyaonyborf.duckdns.org`; the server must allow CORS from `https://aony-mail.github.io` for submissions to work.
+Cloudflare Pages + Pages Functions + D1 版本。首頁是匿名投稿表單，`/admin.html` 是管理員收稿頁。投稿資料只存在 Cloudflare D1，不會送到原本的 DuckDNS 伺服器。
 
-GitHub Pages URL: https://aony-mail.github.io/anonymous-mail/
+## 部署
+
+1. 在 Cloudflare Pages 建立專案並連結此 GitHub repository，Build command 留空，Build output directory 設為 `.`。
+2. 建立 D1 database，名稱 `anonymous-mail`，執行 `schema.sql`。
+3. 在 Pages 專案 Settings → Functions → D1 database bindings 新增 binding `DB`，選剛建立的資料庫。
+4. 在 Settings → Variables and Secrets 設 `ADMIN_USER`、`ADMIN_PASSWORD`、`ADMIN_SESSION_SECRET`（後兩者設為 Secret）。
+5. 推送 commit 後 Pages 會自動部署。網址由 Cloudflare Pages 提供。
+
+免費方案有平台每日使用額度；圖片最多 2 MB，D1 免費儲存額度有限。不要把管理員密碼或 session secret 放進 GitHub。
