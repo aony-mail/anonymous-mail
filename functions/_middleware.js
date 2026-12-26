@@ -68,14 +68,62 @@ async function login(req, env) {
   await env.DB.prepare('INSERT INTO auth_attempts(ip,attempts,locked_until,window_start) VALUES(?,?,?,?) ON CONFLICT(ip) DO UPDATE SET attempts=excluded.attempts,locked_until=excluded.locked_until,window_start=excluded.window_start').bind(ip, attempts, locked, windowStart).run();
   return json({ error: locked ? '登入錯誤太多次，請 15 分鐘後再試' : '帳號或密碼不正確' }, 401);
 }
+async function ensureIgTable(env) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS ig_posts (submission_id INTEGER PRIMARY KEY, key TEXT NOT NULL, image BLOB, state TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', media_id TEXT, updated INTEGER NOT NULL)").run();
+}
+async function graph(env, path, params, method = 'POST') {
+  const token = env.IG_ACCESS_TOKEN.trim();
+  const host = token.startsWith('IG') ? 'https://graph.instagram.com/' : 'https://graph.facebook.com/';
+  const q = new URLSearchParams({ ...params, access_token: token });
+  const r = await fetch(host + path + (method === 'GET' ? '?' + q : ''), method === 'GET' ? {} : { method, body: q });
+  const j = await r.json();
+  if (!r.ok || j.error) throw Object.assign(new Error('IG：' + (j.error?.error_user_msg || j.error?.message || r.status)), { fromIg: true });
+  return j;
+}
+async function publish(req, env, url, id) {
+  if (!env.IG_ACCESS_TOKEN || !env.IG_USER_ID) return json({ error: '尚未設定 IG_ACCESS_TOKEN / IG_USER_ID' }, 503);
+  const sub = await env.DB.prepare('SELECT status FROM submissions WHERE id=?').bind(id).first();
+  if (sub?.status !== 'approved') return json({ error: '請先通過這則投稿' }, 400);
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  if (bytes[0] !== 255 || bytes[1] !== 216 || bytes.length > 1_800_000) return json({ error: '圖片格式或大小不正確' }, 400);
+  const key = crypto.randomUUID(), now = Date.now(), force = url.searchParams.get('force') === '1' ? 1 : 0;
+  // 同一則投稿只允許一個發佈流程，避免重複貼文
+  const claim = await env.DB.prepare("INSERT INTO ig_posts(submission_id,key,image,state,updated) VALUES(?,?,?,'publishing',?) ON CONFLICT(submission_id) DO UPDATE SET key=excluded.key,image=excluded.image,state='publishing',error='',updated=excluded.updated WHERE ig_posts.state='failed' OR (?=1 AND ig_posts.state!='published' AND ig_posts.updated<?)")
+    .bind(id, key, bytes, now, force, now - 120000).run();
+  if (!claim.meta.changes) return json({ error: '這則已發過或正在發佈中，請先到 IG 確認' }, 409);
+  const set = (state, error = '', media = null) => env.DB.prepare('UPDATE ig_posts SET state=?,error=?,media_id=?,updated=? WHERE submission_id=?').bind(state, error, media, Date.now(), id).run();
+  let sending = false;
+  try {
+    const box = await graph(env, env.IG_USER_ID.trim() + '/media', { image_url: url.origin + '/ig/' + key + '.jpg', caption: '匿名投稿 #' + id });
+    let code = '';
+    for (let i = 0; i < 15 && code !== 'FINISHED'; i++) {
+      await new Promise(r => setTimeout(r, 2000));
+      code = (await graph(env, box.id, { fields: 'status_code' }, 'GET')).status_code;
+      if (code === 'ERROR' || code === 'EXPIRED') throw new Error('IG 無法處理圖片');
+    }
+    if (code !== 'FINISHED') throw new Error('IG 處理太久，請稍後再試');
+    sending = true;
+    const post = await graph(env, env.IG_USER_ID.trim() + '/media_publish', { creation_id: box.id });
+    await set('published', '', post.id);
+    await env.DB.prepare('UPDATE ig_posts SET image=NULL WHERE submission_id=?').bind(id).run();
+    return json({ ok: true });
+  } catch (e) {
+    // 已送出發佈卻沒收到明確回覆時，不可直接重試
+    await set(sending && !e.fromIg ? 'unknown' : 'failed', e.message);
+    return json({ error: e.message }, 502);
+  }
+}
 async function dashboard(req, env, url) {
+  await ensureIgTable(env);
   const status = url.searchParams.get('status') || 'pending';
   const countsRow = await env.DB.prepare("SELECT COUNT(*) AS all_count, SUM(status='pending') AS pending, SUM(status='approved') AS approved, SUM(status='rejected') AS rejected FROM submissions").first();
   const counts = { all: countsRow.all_count || 0, pending: countsRow.pending || 0, approved: countsRow.approved || 0, rejected: countsRow.rejected || 0 };
   const query = status === 'all' ? env.DB.prepare('SELECT id,body,created,status,note,image IS NOT NULL AS hasImage FROM submissions ORDER BY created DESC LIMIT 500')
     : env.DB.prepare('SELECT id,body,created,status,note,image IS NOT NULL AS hasImage FROM submissions WHERE status=? ORDER BY created DESC LIMIT 500').bind(status);
   const { results = [] } = await query.all();
-  return json({ counts, rows: results.map(r => ({ ...r, statusLabel: labels[r.status] || r.status, createdLabel: new Date(r.created).toLocaleString('zh-TW') })) });
+  const posts = (await env.DB.prepare('SELECT submission_id,state,error FROM ig_posts').all()).results || [];
+  const igMap = new Map(posts.map(p => [p.submission_id, p]));
+  return json({ counts, rows: results.map(r => ({ ...r, igState: igMap.get(r.id)?.state || '', igError: igMap.get(r.id)?.error || '', statusLabel: labels[r.status] || r.status, createdLabel: new Date(r.created).toLocaleString('zh-TW') })) });
 }
 
 export async function onRequest(context) {
@@ -83,6 +131,11 @@ export async function onRequest(context) {
   const url = new URL(req.url), path = url.pathname;
   if (req.method === 'OPTIONS' && (path.startsWith('/api/') || path.startsWith('/admin/api/'))) return new Response(null, { status: 204, headers: { 'Access-Control-Allow-Origin': url.origin, 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '600' } });
   try {
+    const pic = path.match(/^\/ig\/([0-9a-f-]{36})\.jpg$/);
+    if (pic && (req.method === 'GET' || req.method === 'HEAD')) {
+      const row = await env.DB.prepare('SELECT image FROM ig_posts WHERE key=?').bind(pic[1]).first();
+      return row?.image ? new Response(new Uint8Array(row.image), { headers: { 'Content-Type': 'image/jpeg' } }) : new Response('Not found', { status: 404 });
+    }
     if (path === '/api/submissions' && req.method === 'POST') {
       const d = await readJson(req), body = String(d.body || '').trim();
       if (!body || body.length > 4000) return json({ error: '請填寫心得內容（最多 4000 字）' }, 400);
@@ -97,8 +150,10 @@ export async function onRequest(context) {
       let m = path.match(/^\/admin\/api\/image\/(\d+)$/);
       if (m && req.method === 'GET') {
         const row = await env.DB.prepare('SELECT image,mime FROM submissions WHERE id=?').bind(Number(m[1])).first();
-        return row?.image ? new Response(row.image, { headers: { 'Content-Type': row.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } }) : json({ error: '找不到圖片' }, 404);
+        return row?.image ? new Response(new Uint8Array(row.image), { headers: { 'Content-Type': row.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } }) : json({ error: '找不到圖片' }, 404);
       }
+      m = path.match(/^\/admin\/api\/publish\/(\d+)$/);
+      if (m && req.method === 'POST') { await ensureIgTable(env); return await publish(req, env, url, Number(m[1])); }
       m = path.match(/^\/admin\/api\/review\/(\d+)$/);
       if (m && req.method === 'POST') {
         const d = await readJson(req, 20_000), status = String(d.status || ''), note = String(d.note || '').slice(0, 500);
