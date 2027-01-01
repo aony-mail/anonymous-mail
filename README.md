@@ -11,3 +11,7 @@ Cloudflare Pages + Pages Functions + D1 版本。首頁是匿名投稿表單，`
 5. 推送 commit 後 Pages 會自動部署。網址由 Cloudflare Pages 提供。
 
 免費方案有平台每日使用額度；圖片最多 2 MB，D1 免費儲存額度有限。不要把管理員密碼或 session secret 放進 GitHub。
+
+## 帳號管理
+
+用 `ADMIN_USER` 主帳號登入後台，展開「帳號管理」新增其他管理員。`admin_users` 資料表會自動建立。更換 `ADMIN_SESSION_SECRET` 後，新增帳號的密碼都要重設。
